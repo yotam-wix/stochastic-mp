@@ -7,6 +7,8 @@ from solver import (
     compute_dp_forward,
     compute_dp_backward,
     solve,
+    solve_multistart,
+    solve_sa,
     verify_solution,
 )
 
@@ -156,6 +158,87 @@ def test_random_large():
           f"total={total}, rounds={stats['rounds']}, time={elapsed:.2f}s: OK")
 
 
+# ---------------------------------------------------------------------------
+# Tests for refactored solve() parameters
+# ---------------------------------------------------------------------------
+
+def test_solve_with_initial_weights():
+    """solve() respects a partial initial weight assignment."""
+    xs = np.array([1, 2, 3, 4, 10], dtype=np.float64)
+    ys = np.array([1, 2, 3, 4, 0], dtype=np.float64)
+    # Point 4 (isolated) is already upgraded in the initial weights
+    initial = [1, 1, 1, 1, 3]
+    weights, W, stats = solve(xs, ys, initial_weights=initial)
+    verify_solution(xs, ys, weights, W)
+    assert W == 4
+    assert weights[4] == 3, "pre-upgraded isolated point should stay at 3"
+    print("  solve_with_initial_weights: OK")
+
+
+def test_solve_random_ordering():
+    """Random ordering still produces a valid terminal state."""
+    rng_data = np.random.RandomState(42)
+    n = 500
+    xs = rng_data.uniform(0, 1000, n)
+    ys = rng_data.uniform(0, 1000, n)
+    rng = np.random.RandomState(99)
+    weights, W, stats = solve(xs, ys, ordering="random", rng=rng)
+    verify_solution(xs, ys, weights, W)
+    total = int(weights.sum())
+    print(f"  solve_random_ordering (n={n}): W={W}, total={total}: OK")
+
+
+# ---------------------------------------------------------------------------
+# Tests for multi-start and simulated annealing
+# ---------------------------------------------------------------------------
+
+def test_multistart_at_least_as_good():
+    """Multi-start should be >= the deterministic baseline."""
+    rng_data = np.random.RandomState(42)
+    n = 500
+    xs = rng_data.uniform(0, 1000, n)
+    ys = rng_data.uniform(0, 1000, n)
+
+    baseline_w, W_b, _ = solve(xs, ys, ordering="slack")
+    verify_solution(xs, ys, baseline_w, W_b)
+    baseline_total = int(baseline_w.sum())
+
+    ms_w, W_ms, ms_stats = solve_multistart(xs, ys, n_starts=5, seed=42)
+    verify_solution(xs, ys, ms_w, W_ms)
+    ms_total = int(ms_w.sum())
+
+    assert ms_total >= baseline_total, (
+        f"multi-start {ms_total} < baseline {baseline_total}"
+    )
+    print(f"  multistart_at_least_as_good (n={n}): "
+          f"baseline={baseline_total}, ms={ms_total}, "
+          f"best_run={ms_stats['best_run']}: OK")
+
+
+def test_sa_at_least_as_good():
+    """SA should be >= multi-start result."""
+    rng_data = np.random.RandomState(42)
+    n = 500
+    xs = rng_data.uniform(0, 1000, n)
+    ys = rng_data.uniform(0, 1000, n)
+
+    ms_w, W_ms, _ = solve_multistart(xs, ys, n_starts=5, seed=42)
+    ms_total = int(ms_w.sum())
+
+    sa_w, W_sa, sa_stats = solve_sa(xs, ys, n_starts=5, sa_iterations=30,
+                                    seed=42)
+    verify_solution(xs, ys, sa_w, W_sa)
+    sa_total = int(sa_w.sum())
+
+    assert sa_total >= ms_total, (
+        f"SA {sa_total} < multi-start {ms_total}"
+    )
+    print(f"  sa_at_least_as_good (n={n}): "
+          f"ms={ms_total}, sa={sa_total}, "
+          f"sa_iters={sa_stats['sa_iterations_run']}, "
+          f"improved={sa_stats['sa_improved']}: OK")
+
+
 if __name__ == "__main__":
     print("Running tests...")
     test_fenwick()
@@ -170,4 +253,9 @@ if __name__ == "__main__":
     test_diamond_with_tail()
     test_random_medium()
     test_random_large()
+    print("\n--- Stochastic extension tests ---")
+    test_solve_with_initial_weights()
+    test_solve_random_ordering()
+    test_multistart_at_least_as_good()
+    test_sa_at_least_as_good()
     print("\nAll tests passed!")

@@ -90,9 +90,11 @@ stochastic-mp/
 | `compress_coords` | Maps coordinate values to dense integer ranks for Fenwick indexing |
 | `_dp_fwd` / `_dp_bwd` | Forward/backward DP with inlined Fenwick operations and pre-computed sort orders (plain Python lists for speed) |
 | `_max_dp_fwd` | Optimised variant returning only the global maximum -- used inside the binary search to avoid allocating a full result array |
-| `solve` | Core algorithm: iterative rounds of binary-search-based batch upgrades |
+| `solve` | Core greedy algorithm with configurable candidate ordering and optional initial weights |
+| `solve_multistart` | Multi-start wrapper: runs greedy N times with random orderings, keeps the best |
+| `solve_sa` | Simulated annealing on top of multi-start: perturb, re-optimise, accept/reject |
 | `verify_solution` | Post-solve assertions: constraint check, terminality check, weight validity |
-| `process_file` / `main` | Excel I/O pipeline |
+| `process_file` / `main` | Excel I/O pipeline with CLI argument parsing |
 
 ### 3.3 Performance Optimisations
 
@@ -171,13 +173,7 @@ For the n=10,000 random test case (W=196):
 
 The problem of finding the globally optimal weight assignment is equivalent to maximising the number of weight-3 vertices in a DAG subject to a longest-weighted-path constraint.  This can be formulated as an Integer Linear Program, but with O(n^2) edge constraints for 2D dominance, direct LP solving is impractical for n=10,000.
 
-The greedy-by-slack heuristic with binary search produces a **valid terminal state** (verified by the terminality check) but is not guaranteed to be globally optimal.  Different candidate orderings could yield different terminal states.  Potential improvements include:
-
-- **Multi-start**: Run with several random candidate orderings and keep the best.
-- **LP relaxation**: Solve the continuous relaxation and round.
-- **Predecessor tracking**: Trace critical chains to make more targeted downgrade decisions.
-
-These were considered during development but deferred as the current approach provides verified-correct results with good quality in acceptable time.
+The greedy-by-slack heuristic with binary search produces a **valid terminal state** (verified by the terminality check) but is not guaranteed to be globally optimal.  Different candidate orderings could yield different terminal states -- motivating the stochastic extensions described below.
 
 ### 6.3 Algorithmic Evolution Summary
 
@@ -188,18 +184,97 @@ Attempt 1: Batch upgrade all → one-at-a-time downgrade
 Attempt 2: Batch upgrade all → batch downgrade all violating
   Problem: Infinite oscillation (upgrade pair → both violate → downgrade both → repeat)
 
-Attempt 3 (final): Binary search on safe batch size
+Attempt 3: Binary search on safe batch size (deterministic)
   Monotonic predicate → O(log n) probes per round → correct, fast, no oscillation
+
+Attempt 4 (final): Stochastic optimisation on top of binary search
+  Multi-start random restarts + simulated annealing → explores the solution space
 ```
 
 ---
 
-## 7. Usage
+## 7. Stochastic Optimisation
+
+The deterministic greedy always sorts candidates by slack and commits the first feasible batch.  This is one particular path through the space of valid terminal states.  Different candidate orderings lead to different terminal states with potentially different total weights.  The binary search's monotonicity property (removing a candidate from a set can only decrease chain weights) holds for **any** ordering, so the algorithm is correct regardless of how candidates are arranged.
+
+### 7.1 Multi-Start Random Restarts
+
+The simplest stochastic extension runs the greedy solver multiple times with different candidate orderings:
+
+- **Run 0**: Deterministic baseline (sort by slack ascending, as before).
+- **Runs 1..N-1**: Randomly shuffle the candidate list each round before applying binary search.  Each run uses an independent PRNG seeded from `seed + i` for reproducibility.
+- The best result (highest total weight) across all runs is kept.
+
+Each random ordering explores a different region of the solution space.  Since the binary search finds the largest feasible prefix of the given ordering, shuffling changes *which* candidates end up in the committed batch, leading to a different terminal state.
+
+### 7.2 Simulated Annealing
+
+Starting from the best multi-start result, simulated annealing (SA) refines the solution through local perturbations:
+
+1. **Perturb**: Randomly downgrade 1-3 weight-3 points back to weight 1.  This frees chain capacity and opens upgrade opportunities that were previously blocked.
+2. **Re-optimise**: Run the greedy solver from this perturbed state with a random candidate ordering.  The existing binary-search logic naturally handles partial weight assignments.
+3. **Accept/reject** (Metropolis criterion):
+   - If the new total weight is better or equal: always accept.
+   - If worse by delta: accept with probability exp(-delta / T), where T is the current temperature.
+4. Track the global best across all iterations.
+
+**Cooling schedule**: T starts at 4.0 (enough to occasionally accept losing 2-4 weight units), decays geometrically (T *= 0.95 per iteration), and stops when T < 0.1 or no improvement is found for 20 consecutive iterations.
+
+**Adaptive perturbation**: At high temperatures, 3 points are downgraded per perturbation (encouraging large jumps).  As T decreases, the perturbation size shrinks to 1 (fine-tuning near a local optimum).
+
+### 7.3 Comparative Results
+
+Results on 500 random points (seed=42, W=42):
+
+| Method | Total Weight | Improvement over baseline |
+|--------|-------------|--------------------------|
+| Deterministic greedy | 830 | -- |
+| Multi-start (5 runs) | 836 | +6 (+0.7%) |
+| SA (5 starts + 30 iters) | 840 | +10 (+1.2%) |
+
+All outputs pass `verify_solution` (constraint check + terminality check).
+
+### 7.4 Running Times
+
+For n=500 (representative ratios):
+
+| Phase | Time |
+|-------|------|
+| Single greedy run | ~0.4s |
+| Multi-start (5 runs) | ~2s |
+| SA (30 iterations) | ~12s |
+
+For n=10,000, a single greedy run takes ~6s.  With 10 multi-start runs (~60s) and 100 SA iterations (~600s), the full stochastic pipeline takes roughly 10-12 minutes per file.
+
+---
+
+## 8. Discussion
+
+### 8.1 Why Stochastic Methods Fit This Problem
+
+The candidate ordering determines the terminal state.  Sorting by slack is one heuristic -- it tends to upgrade "safe" points first but may block later upgrades that would yield higher total weight.  Random orderings explore different trade-offs: sometimes upgrading a slightly riskier point early frees up more capacity downstream.
+
+The search space of valid terminal states is large (each weight-1 point is either upgraded or not, subject to the chain constraint), and the greedy is sensitive to ordering, making this a natural fit for stochastic exploration.
+
+### 8.2 SA Design Choices
+
+- **Perturbation by downgrading** (rather than swapping upgrades): Downgrading creates "room" in the chain budget that the re-optimisation step can redistribute more effectively than a targeted swap.
+- **Re-optimise with random ordering**: Combines the SA perturbation with the multi-start idea -- each SA iteration effectively explores a new random restart from a nearby starting point.
+- **Patience-based early stopping**: Avoids wasting time when the solution has converged.
+
+---
+
+## 9. Usage
 
 ```bash
 pip install -r requirements.txt
 # Place .xlsx input files in inputs/
-python solver.py
+python solver.py                          # default: SA mode
+python solver.py --mode greedy            # deterministic only
+python solver.py --mode multistart        # multi-start without SA
+python solver.py --n-starts 20            # more random restarts
+python solver.py --sa-iterations 200      # more SA iterations
+python solver.py --seed 123              # different random seed
 # Results appear in outputs/ with the weight column appended
 ```
 

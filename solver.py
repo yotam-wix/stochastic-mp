@@ -6,9 +6,13 @@ coordinates), assigns weights in {1, 3} to maximize total weight while keeping
 the maximum chain weight equal to the original longest chain length W.
 
 Strategy: iterative rounds of batch upgrades, where each round uses binary
-search to find the largest safe batch (sorted by slack descending).
+search to find the largest safe batch.  Stochastic extensions (multi-start
+random restarts and simulated annealing) explore different candidate orderings
+to find higher-quality terminal states.
 """
 
+import argparse
+import math
 import sys
 import time
 from pathlib import Path
@@ -179,10 +183,24 @@ def compute_dp_backward(xs, ys, weights, y_ranks, max_rank):
 # Core solver
 # ---------------------------------------------------------------------------
 
-def solve(xs, ys):
+def solve(xs, ys, initial_weights=None, ordering="slack", rng=None):
     """
     Assign weights in {1, 3} to maximise total weight subject to
     max-chain-weight <= W (the unweighted longest chain length).
+
+    Parameters
+    ----------
+    xs, ys : array-like
+        Point coordinates.
+    initial_weights : list[int] or None
+        Starting weight assignment.  If None, starts from all-ones.
+        W is always computed from the all-ones baseline regardless.
+    ordering : "slack" | "random"
+        How candidates are ordered each round before binary search.
+        "slack"  -- sort by max_through ascending (most slack first).
+        "random" -- shuffle candidates randomly using *rng*.
+    rng : np.random.RandomState or None
+        Random state used when ordering="random".
 
     Returns (weights_array, W, stats_dict).
     """
@@ -197,12 +215,16 @@ def solve(xs, ys):
     fwd_order = sorted(range(n), key=lambda i: (xs_list[i], -ys_list[i]))
     bwd_order = sorted(range(n), key=lambda i: (-xs_list[i], ys_list[i]))
 
-    # --- Compute W (all weights = 1) ---
-    w_list = [1] * n
-    W = _max_dp_fwd(fwd_order, yr_list, w_list, max_rank)
+    # W is always computed from all-ones (invariant).
+    W = _max_dp_fwd(fwd_order, yr_list, [1] * n, max_rank)
+
+    if initial_weights is not None:
+        w_list = list(initial_weights)
+    else:
+        w_list = [1] * n
 
     if W < 3:
-        return np.ones(n, dtype=np.int32), W, {"rounds": 0, "upgrades": 0}
+        return np.array(w_list, dtype=np.int32), W, {"rounds": 0, "upgrades": 0}
 
     total_rounds = 0
 
@@ -212,7 +234,6 @@ def solve(xs, ys):
         dp_f = _dp_fwd(fwd_order, yr_list, w_list, max_rank)
         dp_b = _dp_bwd(bwd_order, rev_yr_list, w_list, max_rank)
 
-        # Collect candidates sorted by max_through ascending (most slack first)
         cand_indices = []
         for i in range(n):
             if w_list[i] == 1:
@@ -223,14 +244,14 @@ def solve(xs, ys):
         if not cand_indices:
             break
 
-        cand_indices.sort()
+        if ordering == "random" and rng is not None:
+            rng.shuffle(cand_indices)
+        else:
+            cand_indices.sort()
+
         cand_idx = [c[1] for c in cand_indices]
         num_cand = len(cand_idx)
 
-        # Binary search: find the largest k such that upgrading the
-        # first k candidates (most-slack-first) keeps max chain weight <= W.
-        # Monotonic: if k is safe then k-1 is safe (removing an upgrade
-        # can only decrease chain weights).
         lo, hi = 1, num_cand
         best_k = 0
 
@@ -256,6 +277,126 @@ def solve(xs, ys):
     total_upgrades = sum(1 for w in w_list if w == 3)
     weights = np.array(w_list, dtype=np.int32)
     return weights, W, {"rounds": total_rounds, "upgrades": total_upgrades}
+
+
+# ---------------------------------------------------------------------------
+# Multi-start random restarts
+# ---------------------------------------------------------------------------
+
+def solve_multistart(xs, ys, n_starts=10, seed=42):
+    """
+    Run the greedy solver multiple times with different candidate orderings
+    and return the best (highest total weight) terminal state.
+
+    Run 0 uses the deterministic slack-sorted ordering as a baseline.
+    Runs 1..n_starts-1 use random candidate shuffles.
+
+    Returns (best_weights, W, stats_dict).
+    """
+    best_weights, W, best_stats = solve(xs, ys, ordering="slack")
+    best_total = int(best_weights.sum())
+    run_totals = [best_total]
+
+    for i in range(1, n_starts):
+        rng = np.random.RandomState(seed + i)
+        weights, _, stats = solve(xs, ys, ordering="random", rng=rng)
+        total = int(weights.sum())
+        run_totals.append(total)
+        if total > best_total:
+            best_total = total
+            best_weights = weights
+            best_stats = stats
+
+    best_stats = dict(best_stats)
+    best_stats["n_starts"] = n_starts
+    best_stats["run_totals"] = run_totals
+    best_stats["best_run"] = int(np.argmax(run_totals))
+    return best_weights, W, best_stats
+
+
+# ---------------------------------------------------------------------------
+# Simulated annealing
+# ---------------------------------------------------------------------------
+
+def solve_sa(xs, ys, n_starts=10, sa_iterations=100, seed=42,
+             t_start=4.0, alpha=0.95, t_min=0.1, patience=20):
+    """
+    Stochastic optimisation combining multi-start restarts with simulated
+    annealing.
+
+    1. Run multi-start to get a strong initial solution.
+    2. Repeatedly perturb (downgrade random weight-3 points) and re-optimise,
+       accepting/rejecting via the Metropolis criterion.
+
+    Returns (best_weights, W, stats_dict).
+    """
+    ms_weights, W, ms_stats = solve_multistart(xs, ys, n_starts=n_starts,
+                                               seed=seed)
+    if W < 3:
+        ms_stats["sa_iterations_run"] = 0
+        ms_stats["sa_improved"] = False
+        return ms_weights, W, ms_stats
+
+    current_weights = ms_weights.copy()
+    current_total = int(current_weights.sum())
+    best_weights = current_weights.copy()
+    best_total = current_total
+
+    rng = np.random.RandomState(seed)
+    T = t_start
+    no_improve = 0
+    sa_iters_run = 0
+
+    for it in range(sa_iterations):
+        if T < t_min or no_improve >= patience:
+            break
+        sa_iters_run += 1
+
+        # Adaptive perturbation: downgrade more points at high T, fewer at low T
+        n_downgrade = max(1, int(3 * (T / t_start)))
+        upgraded = np.where(current_weights == 3)[0]
+        if len(upgraded) == 0:
+            break
+
+        n_downgrade = min(n_downgrade, len(upgraded))
+        to_downgrade = rng.choice(upgraded, size=n_downgrade, replace=False)
+
+        perturbed = current_weights.tolist()
+        for idx in to_downgrade:
+            perturbed[idx] = 1
+
+        new_weights, _, _ = solve(xs, ys, initial_weights=perturbed,
+                                  ordering="random", rng=rng)
+        new_total = int(new_weights.sum())
+        delta = current_total - new_total
+
+        if delta <= 0:
+            # Improvement (or equal) -- always accept
+            current_weights = new_weights
+            current_total = new_total
+            if new_total > best_total:
+                best_total = new_total
+                best_weights = new_weights.copy()
+                no_improve = 0
+            else:
+                no_improve += 1
+        else:
+            # Worsening -- accept with Boltzmann probability
+            if rng.random() < math.exp(-delta / T):
+                current_weights = new_weights
+                current_total = new_total
+                no_improve += 1
+            else:
+                no_improve += 1
+
+        T *= alpha
+
+    stats = dict(ms_stats)
+    stats["sa_iterations_run"] = sa_iters_run
+    stats["sa_improved"] = best_total > int(ms_weights.sum())
+    stats["sa_best_total"] = best_total
+    stats["ms_best_total"] = int(ms_weights.sum())
+    return best_weights, W, stats
 
 
 # ---------------------------------------------------------------------------
@@ -289,7 +430,8 @@ def verify_solution(xs, ys, weights, W):
 # I/O and main
 # ---------------------------------------------------------------------------
 
-def process_file(input_path: Path, output_path: Path):
+def process_file(input_path: Path, output_path: Path, n_starts=10,
+                 sa_iterations=100, seed=42, mode="sa"):
     """Read an Excel input, solve, verify, and write the result."""
     print(f"\n{'='*60}")
     print(f"Processing: {input_path.name}")
@@ -300,14 +442,30 @@ def process_file(input_path: Path, output_path: Path):
     n = len(xs)
 
     print(f"  Points: {n}")
+    print(f"  Mode: {mode}  n_starts={n_starts}  "
+          f"sa_iterations={sa_iterations}  seed={seed}")
 
     t0 = time.perf_counter()
-    weights, W, stats = solve(xs, ys)
+    if mode == "sa":
+        weights, W, stats = solve_sa(xs, ys, n_starts=n_starts,
+                                     sa_iterations=sa_iterations, seed=seed)
+    elif mode == "multistart":
+        weights, W, stats = solve_multistart(xs, ys, n_starts=n_starts,
+                                             seed=seed)
+    else:
+        weights, W, stats = solve(xs, ys)
     t_solve = time.perf_counter() - t0
 
     print(f"  W (longest chain): {W}")
     print(f"  Upgrades: {stats['upgrades']}  Rounds: {stats['rounds']}")
     print(f"  Total weight: {int(weights.sum())}  (max possible: {3*n})")
+    if "ms_best_total" in stats:
+        print(f"  Multi-start best: {stats['ms_best_total']}  "
+              f"(best run: {stats.get('best_run', '?')})")
+    if "sa_best_total" in stats:
+        print(f"  SA best: {stats['sa_best_total']}  "
+              f"(iters: {stats['sa_iterations_run']}, "
+              f"improved: {stats['sa_improved']})")
     print(f"  Solve time: {t_solve:.2f}s")
 
     t0 = time.perf_counter()
@@ -322,6 +480,19 @@ def process_file(input_path: Path, output_path: Path):
 
 
 def main():
+    parser = argparse.ArgumentParser(
+        description="Maximum Weight Chain Game Solver")
+    parser.add_argument("--mode", choices=["greedy", "multistart", "sa"],
+                        default="sa",
+                        help="Solver mode (default: sa)")
+    parser.add_argument("--n-starts", type=int, default=10,
+                        help="Number of multi-start runs (default: 10)")
+    parser.add_argument("--sa-iterations", type=int, default=100,
+                        help="Max SA iterations (default: 100)")
+    parser.add_argument("--seed", type=int, default=42,
+                        help="Random seed (default: 42)")
+    args = parser.parse_args()
+
     input_dir = Path("inputs")
     output_dir = Path("outputs")
 
@@ -342,7 +513,9 @@ def main():
     t_total = time.perf_counter()
     for f in files:
         out_path = output_dir / f.name
-        process_file(f, out_path)
+        process_file(f, out_path, n_starts=args.n_starts,
+                     sa_iterations=args.sa_iterations, seed=args.seed,
+                     mode=args.mode)
 
     t_total = time.perf_counter() - t_total
     print(f"\n{'='*60}")
